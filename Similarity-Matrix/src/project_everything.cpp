@@ -445,7 +445,7 @@ void convert_and_sketch(const std::string& folder_name, const std::string& index
         int index_of_vector = 0;
         for (const auto& pair : all_projected_vectors) {
             // Extract the base name (DRR111514) from the path
-            std::string stem = fs::path(sig_files[index_of_vector]).stem().string();
+            std::string stem = fs::path(sig_files[index_of_vector++]).stem().string();
             std::string base_name = stem.substr(0, stem.find('.'));
             // Cast vec to VectorXf, divide by sqrt(d), then compute norm
             VectorXi vec = pair.second;
@@ -481,7 +481,6 @@ void convert_and_sketch(const std::string& folder_name, const std::string& index
                     bin_out.write(reinterpret_cast<const char*>(&val), sizeof(int32_t));
                 }
             }
-            index_of_vector++;
         }
         norm_out.close();
         bin_out.close();
