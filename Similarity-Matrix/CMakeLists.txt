@@ -50,6 +50,7 @@ add_executable(project_everything
     src/random_projection.cpp
 )
 target_include_directories(project_everything PRIVATE ${EIGEN_INCLUDE_DIR})
+target_link_libraries(project_everything PRIVATE ZLIB::ZLIB)
 
 add_executable(standalone_projection
     src/standalone_projection.cpp

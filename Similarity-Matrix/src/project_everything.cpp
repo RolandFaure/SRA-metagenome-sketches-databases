@@ -8,6 +8,17 @@
 #include <vector>
 #include <cmath>
 #include <limits>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <cerrno>
+#include <chrono>
+#include <exception>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <Eigen/Dense>
 #include <omp.h>
 #include <zlib.h>
@@ -23,6 +34,7 @@ using std::endl;
 using std::unordered_set;
 using std::vector;
 namespace fs = std::filesystem;
+extern char** environ;
 
 // Extract all 31-mers from a fasta file and store in a set
 std::unordered_set<std::string> extract_31mers(const std::string& fasta_path) {
@@ -69,99 +81,161 @@ double jaccard_distance(const std::unordered_set<std::string>& set1,
 }
 
 
-// Helper to read gzipped file into a string
-std::string read_gzipped_file(const std::string& gz_path) {
-    // Use system gunzip to decompress, read file, then delete
-    std::string temp_file = gz_path.substr(0, gz_path.size() - 3); // Remove .gz
-    std::string gunzip_cmd = "gunzip -c " + gz_path + " > " + temp_file + " 2>/dev/null";
-    int ret = system(gunzip_cmd.c_str());
-    if (ret != 0) {
-        std::cerr << "Error running gunzip on: " << gz_path << std::endl;
-        return "";
+// Read a file into `out`, transparently decompressing it if gzipped.
+// Uses zlib directly (no shell), so paths with spaces/quotes are safe.
+bool read_maybe_gzipped_file(const std::string& path, std::string& out) {
+    out.clear();
+    gzFile f = gzopen(path.c_str(), "rb");
+    if (!f) {
+        std::cerr << "Error opening file: " << path << std::endl;
+        return false;
     }
-    std::ifstream infile(temp_file);
-    if (!infile) {
-        std::cerr << "Error opening decompressed file: " << temp_file << std::endl;
-        std::remove(temp_file.c_str());
-        return "";
+    char buf[1 << 16];
+    int n;
+    while ((n = gzread(f, buf, sizeof(buf))) > 0) out.append(buf, n);
+    int errnum = Z_OK;
+    const char* msg = gzerror(f, &errnum);
+    bool ok = (n == 0) && (errnum == Z_OK || errnum == Z_STREAM_END);
+    if (!ok) {
+        std::cerr << "Error decompressing " << path << ": " << (msg ? msg : "unknown error") << std::endl;
     }
-    std::string contents((std::istreambuf_iterator<char>(infile)), std::istreambuf_iterator<char>());
-    infile.close();
-    std::remove(temp_file.c_str());
-    return contents;
+    gzclose(f);
+    return ok;
 }
 
-void load_signatures(std::string file_name, std::unordered_set<unsigned long int> &hashes, int thread_id){
-    // file_name is a zip file containing a "signatures" folder
-    // In this folder are gzipped files with JSON arrays containing "mins"
-    std::string temp_dir = "/tmp/signature_extract"+std::to_string(thread_id+1);
-    std::string unzip_cmd = "unzip -qq -o " + file_name + " -d " + temp_dir + " 2>/dev/null";
-    int ret = system(unzip_cmd.c_str());
-    if (ret != 0) {
-        std::cerr << "Failed to unzip: " << file_name<<" "
-        << unzip_cmd
-         << std::endl;
-        return;
+// Run an external program with arguments, without going through a shell.
+// stdout/stderr of the child are discarded. Returns true if it exited with 0.
+bool run_program(const std::vector<std::string>& args) {
+    std::vector<char*> argv;
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+    posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+
+    pid_t pid;
+    int rc = posix_spawnp(&pid, argv[0], &actions, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&actions);
+    if (rc != 0) {
+        std::cerr << "Failed to launch " << args[0] << ": " << std::strerror(rc) << std::endl;
+        return false;
     }
-    // else{
-        // std::cerr << unzip_cmd
-        //  << std::endl;
-    // }
-    std::string sig_folder = temp_dir + "/signatures";
-    for (const auto& entry : fs::directory_iterator(sig_folder)) {
-        if (entry.path().extension() == ".gz") {
-            std::string json_str = read_gzipped_file(entry.path().string());
-            if (json_str.empty()) continue;
-            size_t ksize_pos = json_str.find("\"ksize\"");
-            if (ksize_pos == std::string::npos) continue;
-            size_t colon_pos = json_str.find(':', ksize_pos);
-            if (colon_pos == std::string::npos) continue;
-            size_t ksize_end = json_str.find_first_of(",}", colon_pos);
-            std::string ksize_str = json_str.substr(colon_pos + 1, ksize_end - colon_pos - 1);
-            ksize_str.erase(std::remove_if(ksize_str.begin(), ksize_str.end(), ::isspace), ksize_str.end());
-            if (ksize_str != "31") continue;
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return false;
+    }
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
 
-            // Manually extract the "mins" array from the JSON string
-            size_t mins_pos = json_str.find("\"mins\"");
-            if (mins_pos == std::string::npos) continue;
-            size_t array_start = json_str.find('[', mins_pos);
-            size_t array_end = json_str.find(']', array_start);
-            if (array_start == std::string::npos || array_end == std::string::npos) continue;
-            std::string array_str = json_str.substr(array_start + 1, array_end - array_start - 1);
-
-            // Split by comma and parse each value
-            size_t pos = 0;
-            while (pos < array_str.size()) {
-                // Skip whitespace
-                while (pos < array_str.size() && std::isspace(array_str[pos])) ++pos;
-                size_t next_comma = array_str.find(',', pos);
-                std::string num_str;
-                if (next_comma == std::string::npos) {
-                    num_str = array_str.substr(pos);
-                    pos = array_str.size();
-                } else {
-                    num_str = array_str.substr(pos, next_comma - pos);
-                    pos = next_comma + 1;
-                }
-                // Remove whitespace
-                num_str.erase(std::remove_if(num_str.begin(), num_str.end(), ::isspace), num_str.end());
-                if (!num_str.empty()) {
-                    try {
-                        uint64_t val = std::stoull(num_str);
-                        hashes.insert(val);
-                    } catch (...) {
-                        // Ignore parse errors
-                    }
-                }
-            }
+// A uniquely named temporary directory (mkdtemp) that is removed when the
+// object goes out of scope, on every return path. Unique per call, so
+// concurrent runs/threads never share or inherit each other's files.
+struct TempDir {
+    fs::path path;
+    TempDir() {
+        const char* base = std::getenv("TMPDIR");
+        std::string tmpl = std::string(base && *base ? base : "/tmp") + "/signature_extract_XXXXXX";
+        std::vector<char> buf(tmpl.begin(), tmpl.end());
+        buf.push_back('\0');
+        if (mkdtemp(buf.data()) != nullptr) path = buf.data();
+    }
+    bool ok() const { return !path.empty(); }
+    ~TempDir() {
+        if (!path.empty()) {
+            std::error_code ec;
+            fs::remove_all(path, ec);
+            if (ec) std::cerr << "Failed to clean up temp directory " << path << ": " << ec.message() << std::endl;
         }
     }
-    // Optionally, clean up temp_dir if desired
-    std::string cleanup_cmd = "rm -rf " + temp_dir;
-    int cleanup_ret = system(cleanup_cmd.c_str());
-    if (cleanup_ret != 0) {
-        std::cerr << "Failed to clean up temp directory: " << temp_dir << std::endl;
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+};
+
+// Parse a sourmash signature JSON string and insert all "mins" hashes
+// belonging to ksize 31 sketches into `hashes`. Handles files containing
+// one or several sketches (each sketch has its own "ksize" and "mins").
+void parse_signature_json(const std::string& json_str, std::unordered_set<unsigned long int> &hashes){
+    size_t search_pos = 0;
+    while (true) {
+        size_t ksize_pos = json_str.find("\"ksize\"", search_pos);
+        if (ksize_pos == std::string::npos) break;
+        size_t colon_pos = json_str.find(':', ksize_pos);
+        if (colon_pos == std::string::npos) break;
+        size_t ksize_end = json_str.find_first_of(",}", colon_pos);
+        if (ksize_end == std::string::npos) break;
+        std::string ksize_str = json_str.substr(colon_pos + 1, ksize_end - colon_pos - 1);
+        ksize_str.erase(std::remove_if(ksize_str.begin(), ksize_str.end(), ::isspace), ksize_str.end());
+
+        // "mins" for this sketch must appear before the next sketch's "ksize"
+        size_t next_ksize = json_str.find("\"ksize\"", ksize_end);
+        search_pos = (next_ksize == std::string::npos) ? json_str.size() : next_ksize;
+        if (ksize_str != "31") continue;
+
+        // Locate "mins" for this sketch (sourmash may write it before or after ksize,
+        // so search within the enclosing sketch object bounds)
+        size_t obj_start = json_str.rfind('{', ksize_pos);
+        size_t mins_pos = json_str.find("\"mins\"", obj_start == std::string::npos ? 0 : obj_start);
+        if (mins_pos == std::string::npos) continue;
+        if (next_ksize != std::string::npos && mins_pos > next_ksize) continue;
+        size_t array_start = json_str.find('[', mins_pos);
+        if (array_start == std::string::npos) continue;
+        size_t array_end = json_str.find(']', array_start);
+        if (array_end == std::string::npos) continue;
+
+        const char* p = json_str.c_str() + array_start + 1;
+        const char* e = json_str.c_str() + array_end;
+        while (p < e) {
+            while (p < e && !std::isdigit(static_cast<unsigned char>(*p))) ++p;
+            if (p >= e) break;
+            char* endp = nullptr;
+            unsigned long long val = std::strtoull(p, &endp, 10);
+            if (endp == p) { ++p; continue; }
+            hashes.insert(static_cast<unsigned long int>(val));
+            p = endp;
+        }
     }
+}
+
+// Returns false if the sample could not be read reliably; in that case
+// `hashes` is cleared so no partial data is used.
+bool load_signatures(const std::string& file_name, std::unordered_set<unsigned long int> &hashes){
+    // file_name is a zip file containing a "signatures" folder
+    // In this folder are gzipped files with JSON arrays containing "mins"
+    TempDir temp_dir;  // fresh, unique directory; removed on every return path
+    if (!temp_dir.ok()) {
+        std::cerr << "Failed to create temp directory for: " << file_name << " (" << std::strerror(errno) << ")" << std::endl;
+        return false;
+    }
+    if (!run_program({"unzip", "-qq", "-o", file_name, "-d", temp_dir.path.string()})) {
+        std::cerr << "Failed to unzip: " << file_name << std::endl;
+        hashes.clear();
+        return false;
+    }
+    fs::path sig_folder = temp_dir.path / "signatures";
+    std::error_code ec;
+    if (!fs::is_directory(sig_folder, ec)) {
+        std::cerr << "No signatures/ folder in: " << file_name << std::endl;
+        hashes.clear();
+        return false;
+    }
+    for (fs::directory_iterator it(sig_folder, ec), end; !ec && it != end; it.increment(ec)) {
+        if (it->path().extension() != ".gz") continue;
+        std::string json_str;
+        if (!read_maybe_gzipped_file(it->path().string(), json_str)) {
+            std::cerr << "Failed to read " << it->path().filename() << " in: " << file_name << std::endl;
+            hashes.clear();
+            return false;
+        }
+        parse_signature_json(json_str, hashes);
+    }
+    if (ec) {
+        std::cerr << "Error listing signatures/ in " << file_name << ": " << ec.message() << std::endl;
+        hashes.clear();
+        return false;
+    }
+    return true;
 
     // #pragma omp critical
     // {
@@ -183,49 +257,167 @@ void load_signatures(std::string file_name, std::unordered_set<unsigned long int
 }
 
 
+// Load a single plain (non-zipped) sourmash signature file.
+// Supports uncompressed JSON (e.g. .sig, .json) and gzipped JSON (e.g. .sig.gz).
+bool load_signatures_plain(const std::string& file_name, std::unordered_set<unsigned long int> &hashes){
+    std::string json_str;
+    if (!read_maybe_gzipped_file(file_name, json_str)) {
+        hashes.clear();
+        return false;
+    }
+    parse_signature_json(json_str, hashes);
+    return true;
+}
+
+// Dispatch: .zip archives go through the unzip-based loader,
+// everything else is treated as a plain signature file.
+bool load_signatures_any(const std::string& file_name, std::unordered_set<unsigned long int> &hashes){
+    if (fs::path(file_name).extension() == ".zip") {
+        return load_signatures(file_name, hashes);
+    }
+    return load_signatures_plain(file_name, hashes);
+}
+
+// Outcome of loading one sample.
+enum class LoadStatus : char { OK, FAILED, EMPTY };
+
+// Load one sample; never throws (filesystem/allocation errors are caught so a
+// single bad file cannot abort the whole OpenMP run).
+LoadStatus load_sample(const std::string& file_name, std::unordered_set<unsigned long int> &hashes){
+    try {
+        if (!load_signatures_any(file_name, hashes)) { hashes.clear(); return LoadStatus::FAILED; }
+    } catch (const std::exception& e) {
+        hashes.clear();
+        #pragma omp critical(stderr_out)
+        std::cerr << "Error processing " << file_name << ": " << e.what() << std::endl;
+        return LoadStatus::FAILED;
+    }
+    return hashes.empty() ? LoadStatus::EMPTY : LoadStatus::OK;
+}
+
+// Print every sample that was not included, plus a summary.
+void report_skipped(const std::vector<std::string>& files, const std::vector<LoadStatus>& status){
+    size_t failed = 0, empty = 0;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (status[i] == LoadStatus::FAILED) {
+            ++failed;
+            std::cerr << "SKIPPED (read/parse failure): " << files[i] << std::endl;
+        } else if (status[i] == LoadStatus::EMPTY) {
+            ++empty;
+            std::cerr << "SKIPPED (no k=31 hashes): " << files[i] << std::endl;
+        }
+    }
+    std::cerr << "Samples: " << files.size() << " total, "
+              << (files.size() - failed - empty) << " included, "
+              << failed << " failed, " << empty << " empty" << std::endl;
+}
+
+// List regular files in the input folder. Returns false (with a message)
+// if the folder is missing, not a directory, unreadable, or empty.
+bool list_input_files(const std::string& folder_name, std::vector<std::string>& out){
+    std::error_code ec;
+    if (!fs::is_directory(folder_name, ec)) {
+        std::cerr << "Input folder does not exist or is not a directory: " << folder_name << std::endl;
+        return false;
+    }
+    for (fs::directory_iterator it(folder_name, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code ec2;
+        if (it->is_regular_file(ec2)) out.push_back(it->path().string());
+    }
+    if (ec) {
+        std::cerr << "Error listing " << folder_name << ": " << ec.message() << std::endl;
+        return false;
+    }
+    if (out.empty()) {
+        std::cerr << "No files found in input folder: " << folder_name << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// Files this program writes into a database folder. Only these are removed
+// when the folder is reused; nothing else in the folder is touched.
+static const char* const DB_OUTPUT_FILES[] = {
+    "vector_norms.txt", "dimension.txt", "dtype.txt", "vectors.bin"
+};
+
+// Make sure the output folder exists and holds no stale outputs from a
+// previous run. Called only after the input has been validated.
+bool prepare_output_folder(const fs::path& index_folder){
+    std::error_code ec;
+    if (fs::exists(index_folder, ec)) {
+        if (!fs::is_directory(index_folder, ec)) {
+            std::cerr << "Output path exists and is not a directory: " << index_folder << std::endl;
+            return false;
+        }
+        for (const char* name : DB_OUTPUT_FILES) {
+            fs::remove(index_folder / name, ec);
+            if (ec) {
+                std::cerr << "Cannot remove old " << (index_folder / name) << ": " << ec.message() << std::endl;
+                return false;
+            }
+        }
+    } else if (!fs::create_directories(index_folder, ec)) {
+        std::cerr << "Cannot create output folder " << index_folder << ": " << ec.message() << std::endl;
+        return false;
+    }
+    return true;
+}
+
+// Exact, platform-independent norm: sum of squares in 64-bit integers, then
+// one double sqrt. Equals ||vec / sqrt(d)||. Unaffected by -ffast-math,
+// -march=native or SIMD summation order.
+double vector_norm(const VectorXi& vec, int dimension){
+    int64_t sq = 0;
+    for (int i = 0; i < vec.size(); ++i) sq += static_cast<int64_t>(vec[i]) * vec[i];
+    return std::sqrt(static_cast<double>(sq) / dimension);
+}
+
 // Convert function: Load all signatures and write hashes to a plain text file
-void convert(const std::string& folder_name, const std::string& output_file, int num_threads) {
+bool convert(const std::string& folder_name, const std::string& output_file, int num_threads) {
     omp_set_num_threads(num_threads);
 
     // Timing start
     auto start = std::chrono::high_resolution_clock::now();
 
-    // Collect all signature file paths first
+    // Collect all signature file paths first (validate input before touching output)
     std::vector<std::string> sig_files;
-    for (const auto& entry : fs::directory_iterator(folder_name)) {
-        sig_files.push_back(entry.path().string());
-    }
+    if (!list_input_files(folder_name, sig_files)) return false;
 
     // Open output file
     std::ofstream hash_out(output_file);
     if (!hash_out) {
         std::cerr << "Error opening " << output_file << " for writing." << std::endl;
-        return;
+        return false;
     }
 
     // Process each signature file and write hashes
     std::vector<std::pair<std::string, std::unordered_set<unsigned long int>>> temp_results(sig_files.size());
+    std::vector<LoadStatus> status(sig_files.size(), LoadStatus::FAILED);
 
     // Parallel processing with OpenMP
     #pragma omp parallel for schedule(dynamic)
     for (size_t i = 0; i < sig_files.size(); ++i) {
         std::unordered_set<unsigned long int> hashes;
-        load_signatures(sig_files[i], hashes, omp_get_thread_num());
-        
+        status[i] = load_sample(sig_files[i], hashes);
+
         // Extract the base name (e.g., DRR111514) from the path
         std::string stem = fs::path(sig_files[i]).stem().string();
         std::string base_name = stem.substr(0, stem.find('.'));
-        
+        size_t n_hashes = hashes.size();
+
         temp_results[i] = {base_name, std::move(hashes)};
-        
-        #pragma omp critical
+
+        #pragma omp critical(stdout_out)
         {
-            cout << "Processed " << sig_files[i] << "\t#hashes:\t" << temp_results[i].second.size()<< endl;
+            cout << "Processed " << sig_files[i] << "\t#hashes:\t" << n_hashes << endl;
         }
     }
 
-    // Write all results to file
-    for (const auto& result : temp_results) {
+    // Write all results to file (failed/empty samples are not written)
+    for (size_t i = 0; i < temp_results.size(); ++i) {
+        if (status[i] != LoadStatus::OK) continue;
+        const auto& result = temp_results[i];
         hash_out << result.first << ":";
         for (const auto& h : result.second) {
             hash_out << " " << h;
@@ -233,73 +425,133 @@ void convert(const std::string& folder_name, const std::string& output_file, int
         hash_out << "\n";
     }
     hash_out.close();
+    if (!hash_out) {
+        std::cerr << "Error writing " << output_file << std::endl;
+        return false;
+    }
+
+    report_skipped(sig_files, status);
 
     // Timing end
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> elapsed = end - start;
     cout << "Time to convert all signatures: " << elapsed.count() << " seconds" << endl;
+    return true;
+}
+
+// Write the database files. names[i] / vectors[i] are written in order;
+// include[i] == false entries are skipped. Returns false on any I/O error.
+bool write_database(const fs::path& index_folder, int dimension, bool use_int16,
+                    const std::vector<std::string>& names,
+                    const std::vector<VectorXi>& vectors,
+                    const std::vector<char>& include){
+    std::ofstream norm_out(index_folder / "vector_norms.txt");
+    std::ofstream dim_out(index_folder / "dimension.txt");
+    std::ofstream dtype_out(index_folder / "dtype.txt");
+    std::ofstream bin_out(index_folder / "vectors.bin", std::ios::binary);
+    if (!norm_out || !dim_out || !dtype_out || !bin_out) {
+        std::cerr << "Error opening output files in " << index_folder << " for writing." << std::endl;
+        return false;
+    }
+    dim_out << dimension << "\n";
+    dtype_out << (use_int16 ? "int16" : "int32") << "\n";
+
+    size_t zero_norm = 0;
+    for (size_t idx = 0; idx < vectors.size(); ++idx) {
+        if (!include[idx]) continue;
+        const VectorXi& vec = vectors[idx];
+        double norm = vector_norm(vec, dimension);
+        if (norm == 0.0) {
+            ++zero_norm;
+            std::cerr << "SKIPPED (zero norm): " << names[idx] << std::endl;
+            continue;
+        }
+        norm_out << names[idx] << " " << norm << "\n";
+
+        if (use_int16) {
+            // Write vector as int16_t, byte-packed, with overflow capping
+            constexpr int32_t int16_max = std::numeric_limits<int16_t>::max();
+            constexpr int32_t int16_min = std::numeric_limits<int16_t>::min();
+            for (int i = 0; i < vec.size(); ++i) {
+                int32_t val32 = static_cast<int32_t>(vec[i]);
+                int16_t val16 = static_cast<int16_t>(std::min(int16_max, std::max(int16_min, val32)));
+                bin_out.write(reinterpret_cast<const char*>(&val16), sizeof(int16_t));
+            }
+        } else {
+            // Write vector as int32_t, byte-packed
+            for (int i = 0; i < vec.size(); ++i) {
+                int32_t val = static_cast<int32_t>(vec[i]);
+                bin_out.write(reinterpret_cast<const char*>(&val), sizeof(int32_t));
+            }
+        }
+    }
+    norm_out.close(); bin_out.close(); dim_out.close(); dtype_out.close();
+    if (!norm_out || !bin_out || !dim_out || !dtype_out) {
+        std::cerr << "Error writing output files in " << index_folder << " (disk full?)" << std::endl;
+        return false;
+    }
+    if (zero_norm) std::cerr << zero_norm << " sample(s) skipped for zero norm" << std::endl;
+    return true;
 }
 
 // Sketch function: Read hashes from plain text file and create vector sketches
-void sketch(const std::string& hash_file, const std::string& index_folder, int dimension, bool use_int16) {
-    if (index_folder[index_folder.size()-1] != '/'){
-        const_cast<std::string&>(index_folder) += '/';
-    }
-    
-    // Ensure index_folder exists and is empty
-    if (fs::exists(index_folder)) {
-        // Remove all contents if not empty
-        for (const auto& entry : fs::directory_iterator(index_folder)) {
-            fs::remove_all(entry.path());
-        }
-    } else {
-        // Create the directory if it doesn't exist
-        fs::create_directories(index_folder);
+bool sketch(const std::string& hash_file, const std::string& index_folder, int dimension, bool use_int16) {
+    // Validate input before touching the output folder
+    std::ifstream hash_in(hash_file);
+    if (!hash_in) {
+        std::cerr << "Error opening " << hash_file << " for reading." << std::endl;
+        return false;
     }
 
     // Timing start
     auto start = std::chrono::high_resolution_clock::now();
 
-    // Read hashes from file
-    std::ifstream hash_in(hash_file);
-    if (!hash_in) {
-        std::cerr << "Error opening " << hash_file << " for reading." << std::endl;
-        return;
-    }
-
-    std::vector<std::pair<std::string, std::unordered_set<unsigned long int>>> all_hashes;
+    std::vector<std::string> names;
+    std::vector<std::unordered_set<unsigned long int>> all_hashes;
     std::string line;
+    size_t empty_lines = 0;
     while (std::getline(hash_in, line)) {
         size_t colon_pos = line.find(':');
         if (colon_pos == std::string::npos) continue;
-        
+
         std::string name = line.substr(0, colon_pos);
         std::unordered_set<unsigned long int> hashes;
-        
+
         // Parse hashes
         std::istringstream iss(line.substr(colon_pos + 1));
         unsigned long int hash;
         while (iss >> hash) {
             hashes.insert(hash);
         }
-        if(hashes.empty()) continue;
-        all_hashes.emplace_back(name, std::move(hashes));
+        if (hashes.empty()) {
+            ++empty_lines;
+            std::cerr << "SKIPPED (no hashes): " << name << std::endl;
+            continue;
+        }
+        names.push_back(std::move(name));
+        all_hashes.push_back(std::move(hashes));
     }
     hash_in.close();
 
-    cout << "Loaded " << all_hashes.size() << " hash sets from " << hash_file << endl;
+    cout << "Loaded " << all_hashes.size() << " hash sets from " << hash_file
+         << " (" << empty_lines << " empty skipped)" << endl;
+    if (all_hashes.empty()) {
+        std::cerr << "No usable hash sets in " << hash_file << "; output left untouched." << std::endl;
+        return false;
+    }
+
+    if (!prepare_output_folder(index_folder)) return false;
 
     // Project all hash sets to vectors
-    std::vector<std::pair<int, VectorXi>> all_projected_vectors(all_hashes.size());
-    
+    std::vector<VectorXi> vectors(all_hashes.size());
+
     #pragma omp parallel for schedule(dynamic)
     for (size_t i = 0; i < all_hashes.size(); ++i) {
-        const auto& hashes = all_hashes[i].second;
-        all_projected_vectors[i] = {static_cast<int>(hashes.size()), transform_set_into_vector(hashes, dimension)};
-        
-        #pragma omp critical
+        vectors[i] = transform_set_into_vector(all_hashes[i], dimension);
+
+        #pragma omp critical(stdout_out)
         {
-            cout << "Projected " << all_hashes[i].first << endl;
+            cout << "Projected " << names[i] << endl;
         }
     }
 
@@ -308,185 +560,57 @@ void sketch(const std::string& hash_file, const std::string& index_folder, int d
     std::chrono::duration<double> elapsed = end - start;
     cout << "Time to compute all projected vectors: " << elapsed.count() << " seconds" << endl;
 
-    // Output norms and names to a text file, and all vectors as byte-packed int32/int16 to a binary file
-    std::ofstream norm_out(index_folder + "vector_norms.txt");
-    std::ofstream dim_out(index_folder + "dimension.txt");
-    std::ofstream dtype_out(index_folder + "dtype.txt");
-    std::ofstream bin_out(index_folder + "vectors.bin", std::ios::binary);
-    
-    if (!norm_out) {
-        std::cerr << "Error opening vector_norms.txt for writing." << std::endl;
-    }
-    if (!bin_out) {
-        std::cerr << "Error opening vectors.bin for writing." << std::endl;
-    }
-    
-    if (norm_out && bin_out && dim_out && dtype_out) {
-        dim_out << dimension << "\n";
-        dtype_out << (use_int16 ? "int16" : "int32") << "\n";
-        
-        for (size_t index_of_vector = 0; index_of_vector < all_projected_vectors.size(); ++index_of_vector) {
-            const auto& pair = all_projected_vectors[index_of_vector];
-            const std::string& base_name = all_hashes[index_of_vector].first;
-            
-            // Cast vec to VectorXf, divide by sqrt(d), then compute norm
-            VectorXi vec = pair.second;
-            VectorXf vec_f = pair.second.cast<float>() / std::sqrt(static_cast<float>(dimension));
-            double norm = vec_f.norm();
-            // if(norm == 0) continue;
-            if(norm == 0.0) {
-                std::cerr << "Warning: Vector for " << base_name << " has zero norm." << std::endl; // should create a log file instead
-                continue;
-            }
-            norm_out << base_name << " " << norm << "\n";
-            
-            if (use_int16) {
-                // Write vector as int16_t, byte-packed, with overflow capping
-                constexpr int16_t int16_max = std::numeric_limits<int16_t>::max();
-                constexpr int16_t int16_min = std::numeric_limits<int16_t>::min();
-                for (int i = 0; i < vec.size(); ++i) {
-                    int32_t val32 = static_cast<int32_t>(vec[i]);
-                    int16_t val16;
-                    if (val32 > int16_max) {
-                        val16 = int16_max;
-                    } else if (val32 < int16_min) {
-                        val16 = int16_min;
-                    } else {
-                        val16 = static_cast<int16_t>(val32);
-                    }
-                    bin_out.write(reinterpret_cast<const char*>(&val16), sizeof(int16_t));
-                }
-            } else {
-                // Write vector as int32_t, byte-packed
-                for (int i = 0; i < vec.size(); ++i) {
-                    int32_t val = static_cast<int32_t>(vec[i]);
-                    bin_out.write(reinterpret_cast<const char*>(&val), sizeof(int32_t));
-                }
-            }
-        }
-        
-        norm_out.close();
-        bin_out.close();
-        dim_out.close();
-        dtype_out.close();
-    }
+    std::vector<char> include(vectors.size(), 1);
+    return write_database(index_folder, dimension, use_int16, names, vectors, include);
 }
 
-void convert_and_sketch(const std::string& folder_name, const std::string& index_folder, int dimension, bool use_int16, int num_threads)
+bool convert_and_sketch(const std::string& folder_name, const std::string& index_folder, int dimension, bool use_int16, int num_threads)
 {
     omp_set_num_threads(num_threads);
-    if (index_folder[index_folder.size()-1] != '/'){
-        const_cast<std::string&>(index_folder) += '/';
-    }
-    
-    // Ensure index_folder exists and is empty
-    if (fs::exists(index_folder)) {
-        // Remove all contents if not empty
-        for (const auto& entry : fs::directory_iterator(index_folder)) {
-            fs::remove_all(entry.path());
-        }
-    } else {
-        // Create the directory if it doesn't exist
-        fs::create_directories(index_folder);
-    }
-
-
-    std::vector<std::unordered_set<unsigned long int>> all_hash_sets;
-    std::vector<std::pair<int, VectorXi>> all_projected_vectors;
-    // std::vector<std::string> folder_names;
-    int nb_loads = 0;
 
     // Timing start
     auto start = std::chrono::high_resolution_clock::now();
 
-    // Collect all signature file paths first
+    // Collect all signature file paths first (validate input before touching output)
     std::vector<std::string> sig_files;
-    for (const auto& entry : fs::directory_iterator(folder_name)) {
-        sig_files.push_back(entry.path().string());
-    }
+    if (!list_input_files(folder_name, sig_files)) return false;
+
+    if (!prepare_output_folder(index_folder)) return false;
 
     // Prepare storage for results
-    std::vector<std::pair<int, VectorXi>> temp_projected_vectors(sig_files.size());
+    std::vector<VectorXi> vectors(sig_files.size());
+    std::vector<LoadStatus> status(sig_files.size(), LoadStatus::FAILED);
 
     // Parallel processing with OpenMP
     #pragma omp parallel for schedule(dynamic)
     for (size_t i = 0; i < sig_files.size(); ++i) {
         std::unordered_set<unsigned long int> hashes;
-        load_signatures(sig_files[i], hashes, omp_get_thread_num());
-        temp_projected_vectors[i] = {static_cast<int>(hashes.size()), transform_set_into_vector(hashes, dimension)};
-        #pragma omp critical
+        status[i] = load_sample(sig_files[i], hashes);
+        if (status[i] == LoadStatus::OK) {
+            vectors[i] = transform_set_into_vector(hashes, dimension);
+        }
+        #pragma omp critical(stdout_out)
         {
-            cout << "Processed " << sig_files[i] << "\t#hashes:\t" <<  hashes.size()<< endl;
+            cout << "Processed " << sig_files[i] << "\t#hashes:\t" << hashes.size() << endl;
         }
     }
- 
-    // Move results to main vector
-    all_projected_vectors = std::move(temp_projected_vectors);
 
     // Timing end
     auto end = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> elapsed = end - start;
     cout << "Time to compute all projected vectors: " << elapsed.count() << " seconds" << endl;
 
-    // Output norms and names to a text file, and all vectors as byte-packed int32/int16 to a binary file
-    std::ofstream norm_out(index_folder + "vector_norms.txt");
-    std::ofstream dim_out(index_folder + "dimension.txt");
-    std::ofstream dtype_out(index_folder + "dtype.txt");
-    std::ofstream bin_out(index_folder + "vectors.bin", std::ios::binary);
-    if (!norm_out) {
-        std::cerr << "Error opening vector_norms.txt for writing." << std::endl;
+    report_skipped(sig_files, status);
+
+    std::vector<std::string> names(sig_files.size());
+    std::vector<char> include(sig_files.size());
+    for (size_t i = 0; i < sig_files.size(); ++i) {
+        // Extract the base name (DRR111514) from the path
+        std::string stem = fs::path(sig_files[i]).stem().string();
+        names[i] = stem.substr(0, stem.find('.'));
+        include[i] = (status[i] == LoadStatus::OK);
     }
-    if (!bin_out) {
-        std::cerr << "Error opening vectors.bin for writing." << std::endl;
-    }
-    if (norm_out && bin_out && dim_out && dtype_out) {
-        dim_out << dimension << "\n";
-        dtype_out << (use_int16 ? "int16" : "int32") << "\n";
-        int index_of_vector = 0;
-        for (const auto& pair : all_projected_vectors) {
-            // Extract the base name (DRR111514) from the path
-            std::string stem = fs::path(sig_files[index_of_vector++]).stem().string();
-            std::string base_name = stem.substr(0, stem.find('.'));
-            // Cast vec to VectorXf, divide by sqrt(d), then compute norm
-            VectorXi vec = pair.second;
-            VectorXf vec_f = pair.second.cast<float>() / std::sqrt(static_cast<float>(dimension));
-            double norm = vec_f.norm();
-            if(norm == 0) continue;
-            norm_out << base_name << " " << norm << "\n";
-            
-            if (use_int16) {
-                // Write vector as int16_t, byte-packed, with overflow capping
-                constexpr int16_t int16_max = std::numeric_limits<int16_t>::max();
-                constexpr int16_t int16_min = std::numeric_limits<int16_t>::min();
-                for (int i = 0; i < vec.size(); ++i) {
-                    int32_t val32 = static_cast<int32_t>(vec[i]);
-                    int16_t val16;
-                    if (val32 > int16_max) {
-                        val16 = int16_max;
-                    } else if (val32 < int16_min) {
-                        val16 = int16_min;
-                    } else {
-                        val16 = static_cast<int16_t>(val32);
-                    }
-                    if(val32 != val16){
-                        std::cout<<i<<" "<<val16<<" "<<val32<<std::endl;
-                    }
-                    bin_out.write(reinterpret_cast<const char*>(&val16), sizeof(int16_t));
-                }
-            } else {
-                // Write vector as int32_t, byte-packed
-                std::cout<<vec.size()<<std::endl;
-                for (int i = 0; i < vec.size(); ++i) {
-                    int32_t val = static_cast<int32_t>(vec[i]);
-                    bin_out.write(reinterpret_cast<const char*>(&val), sizeof(int32_t));
-                }
-            }
-        }
-        norm_out.close();
-        bin_out.close();
-        dim_out.close();
-        dtype_out.close();
-    }
+    return write_database(index_folder, dimension, use_int16, names, vectors, include);
 }
 
 
@@ -555,14 +679,21 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    auto start = std::chrono::high_resolution_clock::now();
+
+    bool ok = false;
     if (is_convert) {
-        convert(input_path, output_path, t);
+        ok = convert(input_path, output_path, t);
     } else if (is_sketch) {
-        sketch(input_path, output_path, d, use_int16);
+        ok = sketch(input_path, output_path, d, use_int16);
     }
     else if(is_convert_and_sketch){
-        convert_and_sketch(input_path, output_path, d, use_int16, t);
+        ok = convert_and_sketch(input_path, output_path, d, use_int16, t);
     }
 
-    return 0;
+    auto end = std::chrono::high_resolution_clock::now();
+    std::chrono::duration<double> elapsed = end - start;
+    std::cerr << "Total execution time: " << elapsed.count() << " seconds\n";
+
+    return ok ? 0 : 1;
 }
